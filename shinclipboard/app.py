@@ -46,8 +46,8 @@ from .macos import (
 )
 from .platform_support import IS_MAC, UI_FONT_FAMILY
 from .single_instance import SingleInstance
-from .startup import BACKGROUND_FLAG, migrate_legacy_startup, refresh_startup, set_startup, startup_enabled
-from .storage import JsonStore, default_data_dir, library_image_paths, migrate_legacy_data_dir
+from .startup import BACKGROUND_FLAG, refresh_startup, set_startup, startup_enabled
+from .storage import JsonStore, default_data_dir, library_image_paths
 from .transfer import (
     create_backup,
     export_settings_package,
@@ -3314,8 +3314,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run(argv: list[str] | None = None) -> None:
-    migrate_legacy_data_dir()
-    migrate_legacy_startup()
     refresh_startup()
     args = build_parser().parse_args(argv)
     instance = SingleInstance(args.data_dir)

@@ -8,10 +8,6 @@ from pathlib import Path
 
 APP_NAME = "ShinClipboard"
 BUNDLE_ID = "com.shinclipboard.app"
-# The app was called NewClipboard until 0.3.0. Autostart entries written by
-# that build point at the old executable, so they are migrated, not left behind.
-LEGACY_APP_NAME = "NewClipboard"
-LEGACY_BUNDLE_ID = "com.newclipboard.app"
 
 
 def _plist_path(bundle_id: str) -> Path:
@@ -109,38 +105,4 @@ def refresh_startup() -> bool:
         set_startup(True)
         return True
     except (OSError, ValueError, plistlib.InvalidFileException):
-        return False
-
-
-def migrate_legacy_startup() -> bool:
-    """Move a NewClipboard autostart entry onto the current executable.
-
-    Returns True when a legacy entry was found and replaced. Leaving it in
-    place would keep launching the old build at login.
-    """
-    try:
-        if os.name == "nt":
-            if not _registry_entry_exists(LEGACY_APP_NAME):
-                return False
-            set_startup(True)
-            import winreg
-
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Run",
-                0,
-                winreg.KEY_SET_VALUE,
-            ) as key:
-                try:
-                    winreg.DeleteValue(key, LEGACY_APP_NAME)
-                except FileNotFoundError:
-                    pass
-            return True
-        legacy = _plist_path(LEGACY_BUNDLE_ID)
-        if not legacy.exists():
-            return False
-        set_startup(True)
-        legacy.unlink()
-        return True
-    except OSError:
         return False
