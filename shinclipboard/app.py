@@ -19,6 +19,7 @@ import pyperclip
 from PIL import Image, ImageTk
 
 from .capture_overlay import RegionSelector
+from .capture_toast import CaptureToast
 from . import ocr
 from .clipboard_images import clipboard_change_token, read_clipboard_image, write_clipboard_image
 from .colors import normalize_hex_color, parse_hex_color, swatch_image
@@ -26,6 +27,7 @@ from .core import FifoQueue, HistoryItem
 from .editor import PRIMARY_KEY, ImageEditorWindow, cleanup_exports, write_export
 from .fonts import CATALOG as FONT_CATALOG
 from .hotkeys import GlobalHotkeyService
+from .icons import tool_icon
 from .macos import (
     ACCESSIBILITY_HINT,
     ACCESSIBILITY_PANE,
@@ -162,6 +164,7 @@ class ShinClipboardApp:
         self.editors: set[ImageEditorWindow] = set()
         self.capturing = False
         self._selector: RegionSelector | None = None
+        self._capture_toast: CaptureToast | None = None
         self._countdown_window: tk.Toplevel | None = None
         self._countdown_job: str | None = None
         self._countdown_left = 0
@@ -336,7 +339,12 @@ class ShinClipboardApp:
         footer = ttk.Frame(self.call_window)
         footer.pack(side="bottom", fill="x")
         # The settings window used to be reachable only from the tray icon.
-        ttk.Button(footer, text="⚙ 設定・編集", command=self._open_settings_from_popup).pack(side="right", padx=(0, 8), pady=(2, 6))
+        # A drawn cog: the font's "⚙" glyph came out looking like a flower.
+        self._settings_button = ttk.Button(
+            footer, text="設定・編集", compound="left", command=self._open_settings_from_popup
+        )
+        self._settings_button.pack(side="right", padx=(0, 8), pady=(2, 6))
+        self._paint_settings_icon()
         hint = ttk.Label(footer, text=CALL_WINDOW_HINT, style="Hint.TLabel", padding=(10, 4, 10, 6))
         hint.pack(side="left", fill="x", expand=True)
         # The hint lists every key and the window is small and resizable, so it
@@ -2654,6 +2662,12 @@ class ShinClipboardApp:
                 mappings[rule["hotkey"]] = lambda value=rule_id: self.events.put(("apply_transform", value))
         return mappings
 
+    def _paint_settings_icon(self) -> None:
+        """Draw the popup's settings cog in the current theme's text colour."""
+        ink = self._theme_colors()["foreground"]
+        self._settings_icon = ImageTk.PhotoImage(tool_icon("gear", 16, ink), master=self.call_window)
+        self._settings_button.configure(image=self._settings_icon)
+
     def _apply_appearance(self) -> None:
         settings = self.config["settings"]
         size = int(settings.get("font_size", 11))
@@ -2685,6 +2699,8 @@ class ShinClipboardApp:
                 style_list(widget, colors)
         if hasattr(self, "settings_scroller"):
             self.settings_scroller.repaint()
+        if hasattr(self, "_settings_button"):
+            self._paint_settings_icon()
         for editor in list(self.editors):
             editor.apply_theme(colors)
         style = ttk.Style()
@@ -2938,11 +2954,13 @@ class ShinClipboardApp:
         ]
         for window in self._hidden_for_capture:
             window.withdraw()
+        # The last shot's thumbnail must not end up in this one.
+        had_toast = self._dismiss_capture_toast()
         self.root.update_idletasks()
         # Give the compositor a moment to actually take our windows off screen,
         # otherwise they end up inside the screenshot. Nothing was hidden when
         # the request came from a hotkey, so no wait is needed then.
-        self.root.after(120 if (self._hidden_for_capture or wait) else 0, self._run_selector)
+        self.root.after(120 if (self._hidden_for_capture or had_toast or wait) else 0, self._run_selector)
 
     def _start_countdown(self, seconds: int) -> None:
         window = tk.Toplevel(self.root)
@@ -3020,14 +3038,51 @@ class ShinClipboardApp:
             else:
                 self.ocr_image(image)
             return
-        # Captured: only the editor should appear. Restoring the settings or the
-        # popup here would raise them on top of it on every single shot, and the
-        # previous shot's editor is replaced rather than left to pile up.
-        # The plain capture is usable straight away; the editor is optional.
+        # Captured: the picture goes straight to the clipboard, which is all most
+        # shots are for, and a thumbnail offers the editor for a few seconds.
+        # The settings and the popup stay hidden - raising them after every
+        # shot would be in the way - but an editor the user was working in
+        # comes back; it is only replaced once the new shot is opened for editing.
+        self._copy_capture(image)
+        for window in hidden:
+            if any(editor.window is window for editor in self._screenshot_editors()):
+                try:
+                    window.deiconify()
+                except tk.TclError:
+                    pass
+        self._show_capture_toast(image)
+
+    def _show_capture_toast(self, image: Image.Image) -> None:
+        self._dismiss_capture_toast()
+        try:
+            self._capture_toast = CaptureToast(
+                self.root,
+                image,
+                self._theme_colors(),
+                on_edit=lambda: self.edit_capture(image),
+                on_close=self._forget_capture_toast,
+                top_inset=menu_bar_height(),
+            )
+        except tk.TclError:
+            self.edit_capture(image)  # no card to click: fall back to the old flow
+
+    def _forget_capture_toast(self, toast: CaptureToast) -> None:
+        if self._capture_toast is toast:
+            self._capture_toast = None
+
+    def _dismiss_capture_toast(self) -> bool:
+        """Close the thumbnail if one is showing; True when there was one."""
+        toast, self._capture_toast = self._capture_toast, None
+        if toast is None:
+            return False
+        toast.close()
+        return True
+
+    def edit_capture(self, image: Image.Image) -> ImageEditorWindow | None:
+        """Open a shot in the editor, replacing the previous shot's editor."""
         for editor in self._screenshot_editors():
             editor.close()
-        self._copy_capture(image)
-        self.open_editor(image, f"スクリーンショット {image.width}×{image.height}", from_screenshot=True)
+        return self.open_editor(image, f"スクリーンショット {image.width}×{image.height}", from_screenshot=True)
 
     def _screenshot_editors(self) -> list[ImageEditorWindow]:
         return [editor for editor in list(self.editors) if editor.from_screenshot]

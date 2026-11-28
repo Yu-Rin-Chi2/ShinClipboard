@@ -14,15 +14,18 @@ from . import ocr
 from .annotations import (
     PALETTE,
     RASTER_KINDS,
+    ROTATABLE_KINDS,
     AnnotationDocument,
     AnnotationHistory,
     Shape,
     badge_radius,
     effective_pixel_block,
     hit_test,
+    outline_points,
     render,
     render_raster,
     resolve_font,
+    rotate_point,
     text_line_height,
 )
 from .fonts import CATALOG
@@ -33,10 +36,10 @@ from .theme import THEMES, is_dark
 
 # Tool id -> (button label, tooltip-ish hint shown in the status bar).
 TOOLS: tuple[tuple[str, str, str], ...] = (
-    ("select", "選択", "図形をクリックして選び、ドラッグで移動、Deleteで削除します"),
+    ("select", "選択", "図形をクリックして選び、ドラッグで移動、Deleteで削除します。楕円と矩形は上のつまみで回転できます"),
     ("arrow", "矢印", "ドラッグで矢印を引きます"),
-    ("rect", "矩形", "ドラッグで四角を描きます"),
-    ("ellipse", "楕円", "ドラッグで楕円を描きます"),
+    ("rect", "矩形", "ドラッグで四角を描きます。描いた直後の図形はドラッグで移動、矢印キーで微調整できます"),
+    ("ellipse", "楕円", "ドラッグで楕円を描きます。描いた直後の図形はドラッグで移動、上の丸いつまみで回転できます（Shiftで15°刻み）"),
     ("freehand", "ペン", "ドラッグで自由に線を描きます"),
     ("text", "文字", "クリックした位置に文字を入れます"),
     ("number", "番号", "クリックするたびに連番のバッジを置きます"),
@@ -52,6 +55,21 @@ CLICK_TOOLS = {"text", "number"}
 WIDTH_KINDS = {"arrow", "rect", "ellipse", "freehand", "highlight"}
 FILLABLE_KINDS = {"rect", "ellipse"}
 FONT_SIZE_KINDS = {"text", "number"}
+
+# The toolbar offers a few steps instead of a number box: picking "太" is
+# quicker than guessing a pixel width. Shapes still store plain numbers.
+WIDTH_LEVELS = (("細", 2), ("中", 4), ("太", 8))
+FONT_SIZE_LEVELS = (("小", 16), ("中", 24), ("大", 36), ("特大", 56))
+ROTATE_HANDLE_GAP = 26  # canvas pixels from the selection frame to the rotate knob
+ROTATE_HANDLE_RADIUS = 6
+ROTATE_SNAP = 15  # degrees per step while Shift is held
+ROTATE_STICK = 3  # degrees within which a free turn sticks to upright or sideways
+
+
+def nearest_level(value: int, levels: tuple[tuple[str, int], ...]) -> int:
+    """The step closest to a stored value, so an old or odd size still lights a button."""
+    return min((size for _label, size in levels), key=lambda size: abs(size - value))
+
 
 MIN_ZOOM = 0.1
 MAX_ZOOM = 8.0
@@ -154,7 +172,11 @@ class ImageEditorWindow:
         settings = app.config["settings"]
         self.tool_var = tk.StringVar(value="arrow")
         self.color_var = tk.StringVar(value=str(settings.get("annotation_color", PALETTE[0])))
-        self.width_var = tk.StringVar(value=str(settings.get("annotation_width", 4)))
+        try:
+            width = int(settings.get("annotation_width", 4))
+        except (TypeError, ValueError):
+            width = 4
+        self.width_var = tk.StringVar(value=str(nearest_level(width, WIDTH_LEVELS)))
         self.font_size_var = tk.StringVar(value="24")
         self.font_var = tk.StringVar(value=font_label(str(settings.get("annotation_font", ""))))
         self.filled_var = tk.BooleanVar(value=False)
@@ -169,6 +191,8 @@ class ImageEditorWindow:
         # While True the next drag marks the area to read text from, not a shape.
         self._ocr_picking = False
         self._moving: Shape | None = None
+        self._rotating: Shape | None = None  # the shape whose knob is being dragged
+        self._move_needs_history = False
 
         self._offset = (0, 0)
         self._fitted = False
@@ -267,10 +291,11 @@ class ImageEditorWindow:
             swatch.bind("<Button-1>", lambda _event, value=color: self._pick_color(value))
         ttk.Button(options, text="…", width=3, command=self._choose_color).pack(side="left", padx=(6, 0))
         ttk.Separator(options, orient="vertical").pack(side="left", fill="y", padx=12, pady=2)
+        self._level_tiles: list[tuple[tk.Label, tk.StringVar, str]] = []
         ttk.Label(options, text="太さ").pack(side="left")
-        ttk.Spinbox(options, from_=1, to=40, width=4, textvariable=self.width_var).pack(side="left", padx=(4, 12))
+        self._level_buttons(options, self.width_var, WIDTH_LEVELS)
         ttk.Label(options, text="文字サイズ").pack(side="left")
-        ttk.Spinbox(options, from_=8, to=200, width=4, textvariable=self.font_size_var).pack(side="left", padx=(4, 12))
+        self._level_buttons(options, self.font_size_var, FONT_SIZE_LEVELS)
         ttk.Label(options, text="フォント").pack(side="left")
         # The list is filled when the menu opens: the catalog behind it is
         # scanned in the background and may still be on its way.
@@ -299,6 +324,50 @@ class ImageEditorWindow:
         ttk.Button(zoom, text="100%", width=5, command=lambda: self.set_zoom(1.0)).pack(side="left")
         ttk.Button(zoom, text="全体", width=5, command=self._zoom_to_fit).pack(side="left", padx=2)
         self._paint_swatches()
+        self._paint_level_tiles()
+
+    def _level_buttons(self, parent: tk.Misc, variable: tk.StringVar, levels: tuple[tuple[str, int], ...]) -> None:
+        """A row of toggle tiles, one per step, bound to a numeric variable.
+
+        Labels painted by hand, like the macOS tool tiles: Sun Valley's
+        Toolbutton shows no difference between the chosen step and the others,
+        and Aqua ignores a Radiobutton's colours.
+        """
+        group = ttk.Frame(parent)
+        group.pack(side="left", padx=(4, 12))
+        for label, size in levels:
+            # Outlined like a button and the chosen one filled with the accent,
+            # so the steps read as a set of buttons and not as more labels.
+            tile = tk.Label(
+                group, text=label, padx=10, pady=2, cursor="hand2", borderwidth=0, highlightthickness=1,
+            )
+            tile.pack(side="left")
+            tile.bind("<Button-1>", lambda _event, value=str(size): variable.set(value))
+            tile.bind("<Enter>", lambda _event, item=tile: self._paint_level_tile(item, hover=True))
+            tile.bind("<Leave>", lambda _event, item=tile: self._paint_level_tile(item))
+            self._level_tiles.append((tile, variable, str(size)))
+        variable.trace_add("write", lambda *_: self._paint_level_tiles())
+
+    def _paint_level_tile(self, tile: tk.Label, hover: bool = False) -> None:
+        for item, variable, value in self._level_tiles:
+            if item is tile:
+                colors = self._colors
+                if variable.get() == value:
+                    tile.configure(
+                        background=colors["accent"], foreground="#ffffff",
+                        highlightbackground=colors["accent"], highlightcolor=colors["accent"],
+                    )
+                else:
+                    tile.configure(
+                        background=colors["tool_hover" if hover else "background"],
+                        foreground=colors["foreground"],
+                        highlightbackground=colors["swatch_ring"], highlightcolor=colors["swatch_ring"],
+                    )
+                return
+
+    def _paint_level_tiles(self) -> None:
+        for tile, _variable, _value in getattr(self, "_level_tiles", ()):
+            self._paint_level_tile(tile)
 
     def _build_canvas(self) -> None:
         frame = ttk.Frame(self.window)
@@ -316,6 +385,7 @@ class ImageEditorWindow:
         self.canvas.bind("<B1-Motion>", self._on_motion)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
+        self.canvas.bind("<Motion>", self._on_hover)
         self.canvas.bind("<Control-MouseWheel>", self._on_zoom_wheel)
         if IS_MAC:
             self.canvas.bind("<Command-MouseWheel>", self._on_zoom_wheel)
@@ -342,6 +412,9 @@ class ImageEditorWindow:
         self.window.bind("<Delete>", lambda _: self.delete_selected())
         self.window.bind("<BackSpace>", lambda _: self.delete_selected())
         self.window.bind("<Escape>", self._on_escape)
+        for key, (dx, dy) in {"Left": (-1, 0), "Right": (1, 0), "Up": (0, -1), "Down": (0, 1)}.items():
+            self.window.bind(f"<{key}>", lambda _event, dx=dx, dy=dy: self.nudge(dx, dy))
+            self.window.bind(f"<Shift-{key}>", lambda _event, dx=dx, dy=dy: self.nudge(dx * 10, dy * 10))
         self._bind_shortcut("Key-0", lambda _: self._zoom_to_fit())
         self._bind_shortcut("Key-1", lambda _: self.set_zoom(1.0))
         self._bind_shortcut("plus", lambda _: self.zoom_by(1.25))
@@ -452,7 +525,15 @@ class ImageEditorWindow:
         points = [self._to_canvas(x, y) for x, y in shape.points]
         width = max(1, int(shape.width * self.zoom))
         tags = ("shape", shape.id)
-        if shape.kind == "arrow":
+        if shape.is_rotated():
+            # Canvas ovals and rectangles cannot turn; the same polygon the
+            # export draws can.
+            flat = [value for point in outline_points(shape) for value in self._to_canvas(*point)]
+            self.canvas.create_polygon(
+                *flat, outline=shape.color, width=width, fill=shape.color if shape.filled else "",
+                joinstyle="round", tags=tags,
+            )
+        elif shape.kind == "arrow":
             self.canvas.create_line(
                 *points[0], *points[-1], fill=shape.color, width=width, arrow="last",
                 arrowshape=(width * 4, width * 5, width * 2), tags=tags,
@@ -548,9 +629,63 @@ class ImageEditorWindow:
             return
         left, top, right, bottom = shape.bounds()
         pad = max(6.0, shape.width)
-        x0, y0 = self._to_canvas(left - pad, top - pad)
-        x1, y1 = self._to_canvas(right + pad, bottom + pad)
-        self.canvas.create_rectangle(x0, y0, x1, y1, outline="#0ea5e9", dash=(4, 3), width=2, tags="handle")
+        if shape.kind not in ROTATABLE_KINDS:
+            x0, y0 = self._to_canvas(left - pad, top - pad)
+            x1, y1 = self._to_canvas(right + pad, bottom + pad)
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline="#0ea5e9", dash=(4, 3), width=2, tags="handle")
+            return
+        # The frame turns with the shape, and a knob above it turns the shape.
+        frame = [self._to_canvas(*point) for point in outline_points(shape, pad=pad)]
+        self.canvas.create_polygon(
+            *[value for point in frame for value in point], outline="#0ea5e9", fill="", dash=(4, 3), width=2,
+            tags="handle",
+        )
+        anchor, knob = self._rotate_handle(shape)
+        self.canvas.create_line(*anchor, *knob, fill="#0ea5e9", width=2, tags="handle")
+        r = ROTATE_HANDLE_RADIUS
+        self.canvas.create_oval(
+            knob[0] - r, knob[1] - r, knob[0] + r, knob[1] + r, fill="#ffffff", outline="#0ea5e9", width=2,
+            tags="handle",
+        )
+
+    def _rotate_handle(self, shape: Shape) -> tuple[tuple[float, float], tuple[float, float]]:
+        """Canvas points of the frame's top middle and of the rotate knob above it."""
+        left, top, right, _bottom = shape.bounds()
+        pad = max(6.0, shape.width)
+        center = shape.center()
+        anchor = self._to_canvas(*rotate_point((left + right) / 2, top - pad, center, shape.rotation))
+        angle = math.radians(shape.rotation)
+        # "Up" for the shape, turned with it: (0, -1) rotated clockwise.
+        return anchor, (anchor[0] + ROTATE_HANDLE_GAP * math.sin(angle), anchor[1] - ROTATE_HANDLE_GAP * math.cos(angle))
+
+    def _on_rotate_handle(self, event) -> Shape | None:
+        """The selected shape when the press landed on its rotate knob."""
+        shape = self.document.find(self.selected_id) if self.selected_id else None
+        if shape is None or shape.kind not in ROTATABLE_KINDS:
+            return None
+        _anchor, knob = self._rotate_handle(shape)
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        return shape if math.hypot(x - knob[0], y - knob[1]) <= ROTATE_HANDLE_RADIUS + 4 else None
+
+    def _rotate_to(self, event) -> None:
+        shape = self._rotating
+        if shape is None:
+            return
+        cx, cy = self._to_canvas(*shape.center())
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        if math.hypot(x - cx, y - cy) < 2:
+            return  # straight on the centre the direction means nothing
+        # The knob sits straight above the centre at 0°, so measure from "up".
+        angle = math.degrees(math.atan2(x - cx, -(y - cy))) % 360
+        if event.state & 0x0001:  # Shift
+            angle = round(angle / ROTATE_SNAP) * ROTATE_SNAP
+        else:
+            nearest = round(angle / 90) * 90
+            if abs(angle - nearest) <= ROTATE_STICK:
+                angle = nearest
+        shape.rotation = angle % 360
+        self.refresh()
+        self._set_status(f"回転 {shape.rotation:.0f}°")
 
     # ----- mouse ------------------------------------------------------------------
 
@@ -566,22 +701,84 @@ class ImageEditorWindow:
         self._drag_start = (x, y)
         if self._ocr_picking:
             return
+        # The knob works with any tool: a circle is usually turned right after
+        # it is drawn, while the ellipse tool is still chosen.
+        rotating = self._on_rotate_handle(event)
+        if rotating is not None:
+            self.history.push(self.document)
+            self._rotating = rotating
+            return
         tool = self.tool_var.get()
         if tool == "select":
-            shape = hit_test(self.document, x, y, tolerance=max(6.0, 6.0 / max(self.zoom, 0.01)))
+            shape = hit_test(self.document, x, y, tolerance=self._hit_tolerance())
             self.selected_id = shape.id if shape else None
-            self._moving = shape
+            self._start_move(shape)
             if shape is not None:
-                self.history.push(self.document)
                 self._show_shape_style(shape)
             self._paint_selection()
+            return
+        # The shape just drawn stays selected, and grabbing it moves it with
+        # any tool: a box drawn a little off is put right without first going
+        # to the select tool. Only the selected shape is grabbed, so drawing
+        # over other shapes still draws.
+        grabbed = self._selected_under(x, y)
+        if grabbed is not None:
+            self._start_move(grabbed)
             return
         if tool in CLICK_TOOLS:
             return
         self._draft = self._new_shape(tool, [(x, y), (x, y)])
 
+    def _hit_tolerance(self) -> float:
+        return max(6.0, 6.0 / max(self.zoom, 0.01))
+
+    def _selected_under(self, x: float, y: float) -> Shape | None:
+        """The selected shape, when the image point is on it."""
+        shape = self.document.find(self.selected_id) if self.selected_id else None
+        if shape is None:
+            return None
+        return shape if hit_test(AnnotationDocument([shape]), x, y, tolerance=self._hit_tolerance()) else None
+
+    def _start_move(self, shape: Shape | None) -> None:
+        self._moving = shape
+        self._move_needs_history = shape is not None
+
+    def _on_hover(self, event) -> None:
+        """Show what a press would do: turn the knob, move the selection, or the tool."""
+        if self._drag_start is not None or self._ocr_picking:
+            return
+        if self._on_rotate_handle(event) is not None:
+            cursor = "exchange"
+        elif self._selected_under(*self._to_image(event.x, event.y)) is not None:
+            cursor = "fleur"
+        else:
+            cursor = self._tool_cursor()
+        if str(self.canvas.cget("cursor")) != cursor:
+            self.canvas.configure(cursor=cursor)
+
+    def _tool_cursor(self) -> str:
+        return "arrow" if self.tool_var.get() == "select" else "crosshair"
+
+    def nudge(self, dx: int, dy: int) -> str | None:
+        """Move the selected shape with the arrow keys; a run of presses is one undo step."""
+        if self._text_box is not None or not self.selected_id:
+            return None  # the arrows belong to the text being typed
+        shape = self.document.find(self.selected_id)
+        if shape is None:
+            return None
+        key = (shape.id, "nudge")
+        if self._style_edit != key:
+            self.history.push(self.document)
+            self._style_edit = key
+        self.document.replace(shape.moved(dx, dy))
+        self.refresh(rebuild_raster=shape.kind in RASTER_KINDS)
+        return "break"
+
     def _on_motion(self, event) -> None:
         if self._drag_start is None:
+            return
+        if self._rotating is not None:
+            self._rotate_to(event)
             return
         x, y = self._to_image(event.x, event.y)
         if self._ocr_picking:
@@ -593,7 +790,13 @@ class ImageEditorWindow:
             return
         if self._moving is not None:
             dx, dy = x - self._drag_start[0], y - self._drag_start[1]
+            if not dx and not dy:
+                return
             self._drag_start = (x, y)
+            if self._move_needs_history:
+                # Pushed on the first real step, so a plain click is no undo step.
+                self.history.push(self.document)
+                self._move_needs_history = False
             self.document.replace(self._moving.moved(dx, dy))
             self._moving = self.document.find(self._moving.id)
             self.refresh(rebuild_raster=self._moving is not None and self._moving.kind in RASTER_KINDS)
@@ -610,6 +813,10 @@ class ImageEditorWindow:
     def _on_release(self, event) -> None:
         tool = self.tool_var.get()
         start, self._drag_start = self._drag_start, None
+        if self._rotating is not None:
+            self._rotating = None
+            self.refresh()
+            return
         if self._moving is not None:
             self._moving = None
             self.refresh(rebuild_raster=True)
@@ -860,7 +1067,7 @@ class ImageEditorWindow:
         name = self.tool_var.get()
         self._ocr_picking = False  # choosing a tool abandons picking an area to read
         self.selected_id = None
-        self.canvas.configure(cursor="arrow" if name == "select" else "crosshair")
+        self.canvas.configure(cursor=self._tool_cursor())
         self._set_status(next((hint for tool, _label, hint in TOOLS if tool == name), ""))
         self.refresh()
 
@@ -993,6 +1200,7 @@ class ImageEditorWindow:
                 )
             else:
                 button.configure(image=self._icons[name])
+        self._paint_level_tiles()
         self._paint_tool_tiles()
 
     def _paint_tool_tiles(self) -> None:

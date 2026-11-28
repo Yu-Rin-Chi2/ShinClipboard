@@ -116,6 +116,26 @@ def dpi_aware_windows() -> Iterator[bool]:
             pass
 
 
+def physical_cursor_pos() -> tuple[int, int] | None:
+    """Where the mouse really is, in the real pixels the selection overlay uses.
+
+    None where that cannot be asked (not Windows, or no per-monitor DPI API).
+    """
+    user32 = _user32()
+    if user32 is None:
+        return None
+    with dpi_aware_windows() as aware:
+        if not aware:
+            return None
+        point = wintypes.POINT()
+        try:
+            if not user32.GetCursorPos(ctypes.byref(point)):
+                return None
+        except OSError:
+            return None
+        return (point.x, point.y)
+
+
 def virtual_bounds() -> Rect:
     """The rectangle covering every monitor, in the calling thread's DPI context."""
     if IS_MAC:

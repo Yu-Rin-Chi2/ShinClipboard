@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFilter
@@ -103,7 +104,24 @@ def _crop(image: Image.Image, draw: ImageDraw.ImageDraw, side: int, ink: str) ->
     draw.line([(2 * unit, 7 * unit), (17 * unit, 7 * unit), (17 * unit, 22 * unit)], fill=ink, width=width)
 
 
+def _gear(image: Image.Image, draw: ImageDraw.ImageDraw, side: int, ink: str) -> None:
+    """A cog with square teeth and a hole, which the font's "⚙" glyph never looked like."""
+    centre = side / 2
+    outer, inner, hole = side * 0.47, side * 0.34, side * 0.15
+    teeth = 8
+    points = []
+    for index in range(teeth * 4):
+        # Each tooth is a flat top (two outer points) followed by a flat gap.
+        angle = 2 * math.pi * (index - 0.5) / (teeth * 4)
+        radius = outer if index % 4 in (0, 1) else inner
+        points.append((centre + radius * math.cos(angle), centre + radius * math.sin(angle)))
+    draw.polygon(points, fill=ink)
+    draw.ellipse([(centre - inner, centre - inner), (centre + inner, centre + inner)], fill=ink)
+    draw.ellipse([(centre - hole, centre - hole), (centre + hole, centre + hole)], fill=(0, 0, 0, 0))
+
+
 _PAINTERS = {
+    "gear": _gear,
     "select": _select,
     "arrow": _arrow,
     "rect": _rect,

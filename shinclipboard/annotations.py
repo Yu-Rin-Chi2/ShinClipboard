@@ -4,7 +4,7 @@ import platform
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
-from math import atan2, cos, hypot, radians, sin
+from math import atan2, cos, hypot, pi, radians, sin
 from uuid import uuid4
 
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont
@@ -21,6 +21,8 @@ VECTOR_KINDS = ("arrow", "rect", "ellipse", "freehand", "text", "number")
 # these are baked into the background bitmap instead of drawn as canvas items.
 RASTER_KINDS = ("highlight", "blur", "pixelate")
 KINDS = VECTOR_KINDS + RASTER_KINDS
+ROTATABLE_KINDS = ("rect", "ellipse")
+ELLIPSE_STEPS = 96  # segments of a rotated ellipse; smooth at any size a screenshot has
 
 # Floors for the blur and mosaic tools. They make a weak setting harder to read,
 # but neither tool is a secrecy guarantee: blur is a reversible convolution and a
@@ -67,6 +69,16 @@ class Shape:
     font: str = ""  # a family from the font catalog; empty for the platform's default face
     strength: int = 12
     number: int = 1
+    # Degrees clockwise about the centre, for ROTATABLE_KINDS. `points` keep the
+    # unrotated box, so moving and restyling work as for any other shape.
+    rotation: float = 0.0
+
+    def center(self) -> Point:
+        left, top, right, bottom = self.bounds()
+        return ((left + right) / 2, (top + bottom) / 2)
+
+    def is_rotated(self) -> bool:
+        return self.kind in ROTATABLE_KINDS and self.rotation % 360 != 0
 
     def bounds(self) -> tuple[float, float, float, float]:
         xs = [point[0] for point in self.points]
@@ -216,9 +228,42 @@ def render(base: Image.Image, document: AnnotationDocument) -> Image.Image:
     return _apply_crop(image, document)
 
 
+def rotate_point(x: float, y: float, center: Point, degrees: float) -> Point:
+    """`(x, y)` turned clockwise (on screen, y pointing down) about `center`."""
+    angle = radians(degrees)
+    dx, dy = x - center[0], y - center[1]
+    return (center[0] + dx * cos(angle) - dy * sin(angle), center[1] + dx * sin(angle) + dy * cos(angle))
+
+
+def outline_points(shape: Shape, pad: float = 0.0) -> list[Point]:
+    """The outline of a rect or ellipse as a closed polygon, rotation applied.
+
+    `pad` grows the box on every side first, for the selection frame.
+    """
+    left, top, right, bottom = shape.bounds()
+    left, top, right, bottom = left - pad, top - pad, right + pad, bottom + pad
+    center = shape.center()
+    if shape.kind == "ellipse" and not pad:
+        rx, ry = (right - left) / 2, (bottom - top) / 2
+        local = [
+            (center[0] + rx * cos(2 * pi * step / ELLIPSE_STEPS), center[1] + ry * sin(2 * pi * step / ELLIPSE_STEPS))
+            for step in range(ELLIPSE_STEPS)
+        ]
+    else:
+        local = [(left, top), (right, top), (right, bottom), (left, bottom)]
+    return [rotate_point(x, y, center, shape.rotation) for x, y in local]
+
+
 def hit_test(document: AnnotationDocument, x: float, y: float, tolerance: float = 6.0) -> Shape | None:
     """Topmost shape near the point, or None. Later shapes are drawn on top."""
     for shape in reversed(document.shapes):
+        if shape.is_rotated():
+            # Turn the point back instead of the shape, then test the plain box.
+            x_local, y_local = rotate_point(x, y, shape.center(), -shape.rotation)
+            left, top, right, bottom = shape.bounds()
+            if left - tolerance <= x_local <= right + tolerance and top - tolerance <= y_local <= bottom + tolerance:
+                return shape
+            continue
         left, top, right, bottom = shape.bounds()
         if shape.kind == "text":
             right = max(right, left + shape.font_size * max(1, len(shape.text)) * 0.6)
@@ -302,7 +347,17 @@ def _draw_box(draw: ImageDraw.ImageDraw, shape: Shape, method) -> None:
     if right - left < 1 or bottom - top < 1:
         return
     fill = _rgb(shape.color) if shape.filled else None
-    method([(left, top), (right, bottom)], outline=_rgb(shape.color), width=max(1, shape.width), fill=fill)
+    if not shape.is_rotated():
+        method([(left, top), (right, bottom)], outline=_rgb(shape.color), width=max(1, shape.width), fill=fill)
+        return
+    # ImageDraw cannot turn an ellipse or a box, so a rotated one is drawn as
+    # the polygon the canvas preview shows. The stroke is centred on the
+    # outline (draw.ellipse keeps it inside), which only matters for very
+    # thick lines; the first two points are repeated so the seam is joined.
+    points = outline_points(shape)
+    if fill is not None:
+        draw.polygon(points, fill=fill)
+    draw.line(points + points[:2], fill=_rgb(shape.color), width=max(1, shape.width), joint="curve")
 
 
 def _draw_arrow(draw: ImageDraw.ImageDraw, shape: Shape) -> None:

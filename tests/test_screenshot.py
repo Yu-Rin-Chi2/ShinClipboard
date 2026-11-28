@@ -99,6 +99,41 @@ class PlatformTests(unittest.TestCase):
         # Inside the aware block the metrics are physical, so no scaling is needed.
         self.assertAlmostEqual(capture.scale, 1.0, places=2)
 
+    def test_the_overlay_trusts_the_real_pointer_over_tk_s_own_motion_events(self):
+        """Tk's pointer poll posts motion events in virtualised coordinates.
+
+        At 150% those land at 2/3 of the real position, so the selection used
+        to jump away from the mouse while dragging.
+        """
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from shinclipboard import capture_overlay
+
+        selector = capture_overlay.RegionSelector.__new__(capture_overlay.RegionSelector)
+        selector._origin = (-1920, 0)
+        selector._real_pointer = True
+        fake = SimpleNamespace(x=2069, y=1207)  # where the poll's event claims the mouse is
+        with mock.patch.object(capture_overlay, "physical_cursor_pos", return_value=(1184, 1810)):
+            self.assertEqual(selector._screen(fake), (1184, 1810))
+        with mock.patch.object(capture_overlay, "physical_cursor_pos", return_value=None):
+            self.assertEqual(selector._screen(fake), (149, 1207), "falls back to the event")
+        selector._real_pointer = False  # overlay not in real pixels: the event is the right space
+        with mock.patch.object(capture_overlay, "physical_cursor_pos", return_value=(1184, 1810)) as asked:
+            self.assertEqual(selector._screen(fake), (149, 1207))
+            asked.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "per-monitor DPI awareness is Windows only")
+    def test_the_real_pointer_is_read_in_real_pixels(self):
+        from shinclipboard.screenshot import physical_cursor_pos, virtual_bounds, dpi_aware_windows
+
+        with dpi_aware_windows() as aware:
+            bounds = virtual_bounds()
+        if not aware:
+            self.skipTest("no per-monitor DPI awareness")
+        x, y = physical_cursor_pos()
+        self.assertTrue(bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3])
+
     @unittest.skipUnless(os.name == "nt", "per-monitor DPI awareness is Windows only")
     def test_the_overlay_window_itself_is_dpi_aware(self):
         """Tk makes the native window when it is first shown, which fixes its DPI mode.

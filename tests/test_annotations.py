@@ -213,6 +213,42 @@ class HitTestTests(unittest.TestCase):
         self.assertIsNotNone(hit_test(document, 54, 70, tolerance=6))
 
 
+class RotationTests(unittest.TestCase):
+    def _ellipse(self, rotation: float) -> Shape:
+        # A long thin ellipse lying across the middle of a 200x200 picture.
+        return Shape("ellipse", [(20, 90), (180, 110)], color="#ff0000", width=4, rotation=rotation)
+
+    @staticmethod
+    def _red(image: Image.Image, x: int, y: int) -> bool:
+        r, g, b = image.convert("RGB").getpixel((x, y))
+        return r > 200 and g < 80 and b < 80
+
+    def test_a_turned_ellipse_is_drawn_turned(self):
+        flat = render(_base(size=(200, 200)), AnnotationDocument([self._ellipse(0)]))
+        upright = render(_base(size=(200, 200)), AnnotationDocument([self._ellipse(90)]))
+        self.assertTrue(self._red(flat, 21, 100), "the left tip of the lying ellipse")
+        self.assertFalse(self._red(flat, 100, 21))
+        self.assertTrue(self._red(upright, 100, 21), "turned a quarter, the tip points up")
+        self.assertFalse(self._red(upright, 21, 100))
+
+    def test_a_turned_filled_rect_is_a_diamond(self):
+        shape = Shape("rect", [(50, 50), (150, 150)], color="#ff0000", filled=True, rotation=45)
+        image = render(_base(size=(200, 200)), AnnotationDocument([shape]))
+        self.assertTrue(self._red(image, 100, 100))
+        self.assertTrue(self._red(image, 100, 35), "a corner now points up past the old top edge")
+        self.assertFalse(self._red(image, 55, 55), "and the old corner is cut off")
+
+    def test_hit_testing_follows_the_rotation(self):
+        document = AnnotationDocument([self._ellipse(90)])
+        self.assertIsNotNone(hit_test(document, 100, 30))
+        self.assertIsNone(hit_test(document, 30, 100))
+
+    def test_moving_keeps_the_rotation(self):
+        moved = self._ellipse(30).moved(5, 5)
+        self.assertEqual(moved.rotation, 30)
+        self.assertEqual(moved.center(), (105, 105))
+
+
 class DocumentTests(unittest.TestCase):
     def test_numbers_keep_counting_up(self):
         document = AnnotationDocument()

@@ -29,35 +29,57 @@ def portable_to_pynput(value: str) -> str:
 
 
 class DoubleTapDetector:
-    """Detects two bare taps of the same key within `interval` seconds.
+    """Detects two quick, bare taps of the same key.
 
-    A tap only counts when the key was pressed on its own; pressing any other
-    key (for example `Ctrl+C`) cancels the pending tap so that quick shortcut
-    sequences never open the popup by accident.
+    A tap only counts when the key was pressed on its own and let go again
+    within `max_hold` seconds: holding Ctrl for a Ctrl+wheel zoom or a
+    Ctrl+click is not a tap. The second tap has to start within `interval`
+    seconds of the first one ending, and the double tap is reported when the
+    second one is released, so a second press that turns into a hold does not
+    fire either. Pressing any other key (for example `Ctrl+C`) spoils both the
+    tap in progress and the pending one.
     """
 
-    def __init__(self, interval: float = 0.35):
+    def __init__(self, interval: float = 0.3, max_hold: float = 0.25):
         self.interval = interval
-        self.last_press = 0.0
+        self.max_hold = max_hold
         self.is_down = False
+        self._down_at = 0.0
+        self._last_tap_end: float | None = None  # end of a complete first tap
+        self._is_second = False  # the current press follows a first tap closely enough
+        self._spoiled = False  # another key was pressed during the current press
 
     def press(self, now: float | None = None) -> bool:
         if self.is_down:
-            return False
-        self.is_down = True
+            return False  # key repeat while held
         current = time.monotonic() if now is None else now
-        if current - self.last_press <= self.interval:
-            self.last_press = 0.0
+        self.is_down = True
+        self._down_at = current
+        self._spoiled = False
+        self._is_second = self._last_tap_end is not None and current - self._last_tap_end <= self.interval
+        if not self._is_second:
+            self._last_tap_end = None
+        return False
+
+    def release(self, now: float | None = None) -> bool:
+        """End a press; True when it completed a double tap."""
+        if not self.is_down:
+            return False
+        current = time.monotonic() if now is None else now
+        self.is_down = False
+        if self._spoiled or current - self._down_at > self.max_hold:
+            self._last_tap_end = None
+            return False
+        if self._is_second:
+            self._last_tap_end = None
             return True
-        self.last_press = current
+        self._last_tap_end = current
         return False
 
     def cancel(self) -> None:
-        """Forget the pending tap because another key was pressed."""
-        self.last_press = 0.0
-
-    def release(self) -> None:
-        self.is_down = False
+        """Forget every tap because another key was pressed."""
+        self._last_tap_end = None
+        self._spoiled = True
 
 
 def build_listener(mappings: dict[str, Callable[[], None]]):
@@ -226,12 +248,11 @@ class GlobalHotkeyService:
                 if key not in ctrl_keys:
                     self._double_ctrl.cancel()
                     return
-                if self._double_ctrl.press():
-                    self.on_double_ctrl()
+                self._double_ctrl.press()
 
             def on_release(key) -> None:
-                if key in ctrl_keys:
-                    self._double_ctrl.release()
+                if key in ctrl_keys and self._double_ctrl.release():
+                    self.on_double_ctrl()
 
             listener_class = safe_listener_class() if IS_MAC else keyboard.Listener
             self.double_ctrl_listener = listener_class(on_press=on_press, on_release=on_release)

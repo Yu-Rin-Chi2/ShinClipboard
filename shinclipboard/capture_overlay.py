@@ -13,6 +13,7 @@ from .screenshot import (
     dpi_aware_windows,
     monitor_rects,
     normalize_rect,
+    physical_cursor_pos,
     rect_under_point,
     window_rects,
 )
@@ -61,6 +62,7 @@ class RegionSelector:
         self._paint_job: str | None = None
         self._watchdog: str | None = None
         self._finished = False
+        self._real_pointer = False
 
     def start(self) -> None:
         """Grab the screen and show the overlay, or report failure through on_done.
@@ -71,7 +73,10 @@ class RegionSelector:
         made visible once the exits are armed.
         """
         try:
-            with dpi_aware_windows():
+            with dpi_aware_windows() as aware:
+                # Only when the overlay is in real pixels does the system's
+                # pointer position line up with it.
+                self._real_pointer = aware
                 self.capture = capture_virtual_screen()
                 self._monitors = monitor_rects()
                 self._windows = window_rects()
@@ -122,7 +127,15 @@ class RegionSelector:
         self._photo = ImageTk.PhotoImage(self._backdrop_image.point(_DIM_LUT), master=window)
         self.canvas.create_image(0, 0, image=self._photo, anchor="nw")
         self.canvas.create_image(0, 0, anchor="nw", tags="bright", state="hidden")
-        self.canvas.create_rectangle(0, 0, 0, 0, outline="#ffffff", width=2, dash=(5, 3), tags="selection", state="hidden")
+        # Solid, not dashed: Tk restarts a dash pattern at the corner on every
+        # resize, so the dashes on the far edges seemed to crawl while dragging.
+        # A dark ring under the white one keeps the edge visible on white pages.
+        self.canvas.create_rectangle(
+            0, 0, 0, 0, outline="#111827", width=1, tags=("selection", "selection_shadow"), state="hidden"
+        )
+        self.canvas.create_rectangle(
+            0, 0, 0, 0, outline="#ffffff", width=2, tags=("selection", "selection_line"), state="hidden"
+        )
         self.canvas.create_rectangle(0, 0, 0, 0, outline="#38bdf8", width=3, tags="hover", state="hidden")
         self.canvas.create_text(0, 0, text="", fill="#ffffff", anchor="nw", font=(UI_FONT_FAMILY, 16, "bold"), tags="size")
         self.canvas.create_text(
@@ -177,6 +190,19 @@ class RegionSelector:
     # ----- interaction ------------------------------------------------------------
 
     def _screen(self, event) -> tuple[int, int]:
+        """The pointer in screen pixels, read from the system rather than the event.
+
+        On Windows Tk polls the mouse every 250 ms on its own and posts what it
+        finds as a motion event. It asks from the app's DPI-unaware thread, so
+        on a scaled monitor it gets virtualised coordinates (2/3 of the real ones
+        at 150%), and the selection jumped to where the mouse was not - and
+        stayed there while the mouse was still. Asking for the real position
+        on every event makes those fake events harmless.
+        """
+        if self._real_pointer:
+            position = physical_cursor_pos()
+            if position is not None:
+                return position
         return (event.x + self._origin[0], event.y + self._origin[1])
 
     def _canvas_rect(self, rect: Rect) -> Rect:
@@ -263,7 +289,8 @@ class RegionSelector:
         self._bright_photo = ImageTk.PhotoImage(self._backdrop_image.crop((left, top, right, bottom)), master=self.window)
         self.canvas.itemconfigure("bright", image=self._bright_photo, state="normal")
         self.canvas.coords("bright", left, top)
-        self.canvas.coords("selection", left, top, right, bottom)
+        self.canvas.coords("selection_line", left, top, right, bottom)
+        self.canvas.coords("selection_shadow", left - 2, top - 2, right + 2, bottom + 2)
         self.canvas.itemconfigure("selection", state="normal")
         self._show_size(rect)
 

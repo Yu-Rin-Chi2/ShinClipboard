@@ -120,23 +120,44 @@ class HotkeyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             portable_to_pynput("space")
 
-    def test_double_tap_requires_release_and_short_interval(self):
-        detector = DoubleTapDetector(interval=0.35)
-        self.assertFalse(detector.press(1.0))
-        self.assertFalse(detector.press(1.1))
-        detector.release()
-        self.assertTrue(detector.press(1.2))
-        detector.release()
-        self.assertFalse(detector.press(2.0))
+    @staticmethod
+    def _tap(detector, down: float, up: float) -> bool:
+        detector.press(down)
+        return detector.release(up)
+
+    def test_double_tap_fires_on_the_second_quick_release(self):
+        detector = DoubleTapDetector(interval=0.3, max_hold=0.25)
+        self.assertFalse(self._tap(detector, 1.0, 1.1))
+        self.assertFalse(detector.press(1.2), "nothing fires while the second tap is still held")
+        self.assertFalse(detector.press(1.25), "key repeat is ignored")
+        self.assertTrue(detector.release(1.3))
+        self.assertFalse(self._tap(detector, 1.4, 1.5), "a third tap starts over")
+
+    def test_double_tap_needs_a_short_gap(self):
+        detector = DoubleTapDetector(interval=0.3, max_hold=0.25)
+        self.assertFalse(self._tap(detector, 1.0, 1.1))
+        self.assertFalse(self._tap(detector, 1.5, 1.6), "too slow: this is a new first tap")
+        self.assertTrue(self._tap(detector, 1.8, 1.9))
+
+    def test_holding_ctrl_is_not_a_tap(self):
+        # Ctrl held for a Ctrl+wheel zoom or Ctrl+click, twice in a row.
+        detector = DoubleTapDetector(interval=0.3, max_hold=0.25)
+        self.assertFalse(self._tap(detector, 1.0, 1.6))
+        self.assertFalse(self._tap(detector, 1.7, 2.3))
+        self.assertFalse(self._tap(detector, 3.0, 3.1))
+        self.assertFalse(self._tap(detector, 3.2, 3.8), "a long second press does not fire either")
+        self.assertFalse(self._tap(detector, 3.9, 4.0), "and leaves no tap pending")
 
     def test_double_tap_is_cancelled_when_ctrl_is_used_as_a_modifier(self):
-        detector = DoubleTapDetector(interval=0.35)
-        self.assertFalse(detector.press(1.0))  # Ctrl down
+        detector = DoubleTapDetector(interval=0.3, max_hold=0.25)
+        detector.press(1.0)  # Ctrl down
         detector.cancel()  # e.g. "c" pressed while Ctrl is held
-        detector.release()
-        self.assertFalse(detector.press(1.1))  # Ctrl down again quickly: no popup
-        detector.release()
-        self.assertTrue(detector.press(1.2))  # two bare taps still work
+        self.assertFalse(detector.release(1.1))
+        self.assertFalse(self._tap(detector, 1.2, 1.3), "Ctrl+C then Ctrl: no popup")
+        self.assertTrue(self._tap(detector, 1.4, 1.5), "two bare taps still work")
+        self.assertFalse(self._tap(detector, 2.0, 2.1))
+        detector.cancel()  # typing between the taps
+        self.assertFalse(self._tap(detector, 2.2, 2.3))
 
 
 def _destroy_root(root) -> None:
@@ -822,7 +843,7 @@ class ScreenshotAppTests(unittest.TestCase):
         finally:
             _destroy_root(root)
 
-    def test_a_finished_capture_is_copied_before_the_editor_opens(self):
+    def test_a_finished_capture_is_copied_and_only_offered_for_editing(self):
         from shinclipboard import app as app_module
 
         root = self._root()
@@ -836,9 +857,50 @@ class ScreenshotAppTests(unittest.TestCase):
                 self.assertTrue(Path(write.call_args[0][0]).exists(), "the clipboard is fed a real PNG")
                 self.assertEqual(app.last_clipboard_token, 7)
                 self.assertEqual(len(app.history.search()), 1, "the raw capture lands in the history")
-                self.assertEqual(len(app.editors), 1, "and the editor still opens")
                 self.assertFalse(app.capturing)
-                next(iter(app.editors)).close()
+                self.assertEqual(app.editors, set(), "a plain shot opens no editor")
+                toast = app._capture_toast
+                self.assertIsNotNone(toast, "a thumbnail offers the editor instead")
+
+                toast._edit()  # clicking the thumbnail
+                self.assertIsNone(app._capture_toast)
+                self.assertEqual(len(app.editors), 1)
+                editor = next(iter(app.editors))
+                self.assertTrue(editor.from_screenshot)
+                self.assertEqual(editor.base.size, (32, 16))
+                editor.close()
+        finally:
+            _destroy_root(root)
+
+    def test_the_capture_thumbnail_goes_away_and_never_lands_in_the_next_shot(self):
+        from shinclipboard import app as app_module
+        from shinclipboard import capture_toast
+
+        root = self._root()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                app = self._app(root, folder)
+                with unittest.mock.patch.object(app_module, "write_clipboard_image", return_value=1), \
+                        unittest.mock.patch.object(capture_toast, "TOAST_MS", 30):
+                    app.capturing = True
+                    app._capture_done(Image.new("RGB", (8, 8), "red"))
+                    toast = app._capture_toast
+                    for _ in range(20):
+                        if toast.closed:
+                            break
+                        root.after(20, root.quit)
+                        root.mainloop()
+                    self.assertTrue(toast.closed, "it times out by itself")
+                    self.assertIsNone(app._capture_toast)
+
+                    app.capturing = True
+                    app._capture_done(Image.new("RGB", (8, 8), "red"))
+                    toast = app._capture_toast
+                    with unittest.mock.patch("shinclipboard.app.RegionSelector"):
+                        app._begin_capture()
+                    self.assertTrue(toast.closed, "a new capture closes it first")
+                    app._capture_done(None)
+                self.assertEqual(app.editors, set())
         finally:
             _destroy_root(root)
 
@@ -890,7 +952,7 @@ class ScreenshotAppTests(unittest.TestCase):
         finally:
             _destroy_root(root)
 
-    def test_a_successful_capture_shows_only_the_editor(self):
+    def test_a_successful_capture_keeps_the_settings_and_popup_hidden(self):
         from shinclipboard import app as app_module
 
         root = self._root()
@@ -905,8 +967,8 @@ class ScreenshotAppTests(unittest.TestCase):
                 with unittest.mock.patch.object(app_module, "write_clipboard_image", return_value=1):
                     app._capture_done(Image.new("RGB", (8, 8), "red"))
                 self.assertEqual(shown, [], "the windows hidden for the shot stay hidden")
-                self.assertEqual(len(app.editors), 1)
-                next(iter(app.editors)).close()
+                self.assertIsNotNone(app._capture_toast)
+                app._dismiss_capture_toast()
 
                 app.capturing = True
                 app._hidden_for_capture = [app.root, app.call_window]
@@ -925,6 +987,7 @@ class ScreenshotAppTests(unittest.TestCase):
                 with unittest.mock.patch.object(app_module, "write_clipboard_image", return_value=1):
                     app.capturing = True
                     app._capture_done(Image.new("RGB", (8, 8), "red"))
+                    app._capture_toast._edit()
                     first = next(iter(app.editors))
                     self.assertTrue(first.from_screenshot)
                     # An editor opened from the history is not a shot and is left alone.
@@ -946,8 +1009,13 @@ class ScreenshotAppTests(unittest.TestCase):
                     self.assertEqual(hidden, ["editor"])
                     self.assertIn(first.window, app._hidden_for_capture)
 
+                    restored: list[str] = []
+                    first.window.deiconify = lambda: restored.append("editor")
                     app._capture_done(Image.new("RGB", (16, 16), "green"))
-                self.assertNotIn(first, app.editors, "the previous shot's editor is closed")
+                    self.assertEqual(restored, ["editor"], "a plain shot gives the editor in use back")
+                    self.assertIn(first, app.editors)
+                    app._capture_toast._edit()
+                self.assertNotIn(first, app.editors, "editing the new shot replaces the previous shot's editor")
                 self.assertIn(kept, app.editors)
                 shots = [editor for editor in app.editors if editor.from_screenshot]
                 self.assertEqual([editor.base.size for editor in shots], [(16, 16)])
@@ -966,6 +1034,7 @@ class ScreenshotAppTests(unittest.TestCase):
                 with unittest.mock.patch.object(app_module, "write_clipboard_image", return_value=1):
                     app.capturing = True
                     app._capture_done(Image.new("RGB", (8, 8), "red"))
+                    app._capture_toast._edit()
                 editor = next(iter(app.editors))
                 restored: list[str] = []
                 editor.window.deiconify = lambda: restored.append("editor")
@@ -1107,10 +1176,13 @@ class ScreenshotAppTests(unittest.TestCase):
                     editor.assert_not_called()
                     copy.assert_not_called()
 
-                    app.start_capture()  # the ordinary shot afterwards is edited again
+                    app.start_capture()  # the ordinary shot afterwards is copied and offered again
                     app._capture_done(shot)
-                    editor.assert_called_once()
+                    copy.assert_called_once()
+                    self.assertIsNotNone(app._capture_toast)
+                    editor.assert_not_called()
                     self.assertEqual(run.call_count, 1)
+                    app._dismiss_capture_toast()
 
                     app.start_ocr_capture()
                     app._capture_done(None)  # aborted
@@ -1248,6 +1320,121 @@ class ScreenshotAppTests(unittest.TestCase):
                 editor.font_size_var.set("50")
                 editor._commit_text_box()
                 self.assertEqual([(s.text, s.font_size, s.color) for s in editor.document.shapes], [("キー", 50, "#2563eb")])
+                editor.close()
+        finally:
+            _destroy_root(root)
+
+    def test_an_ellipse_is_turned_with_its_knob(self):
+        from types import SimpleNamespace
+
+        root = self._root()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                app = self._app(root, folder)
+                editor = app.open_editor(Image.new("RGB", (400, 300), "white"))
+                editor.set_zoom(1.0)
+                editor._choose_tool("ellipse")
+                press = lambda x, y, state=0: SimpleNamespace(x=x, y=y, state=state)
+                cx, cy = editor._to_canvas(200, 150)
+                editor._on_press(press(cx - 80, cy - 30))
+                editor._on_motion(press(cx + 80, cy + 30))
+                editor._on_release(press(cx + 80, cy + 30))
+                shape = editor.document.find(editor.selected_id)
+                self.assertEqual(shape.kind, "ellipse")
+
+                # Still on the ellipse tool: grabbing the knob turns, it does not draw.
+                _anchor, knob = editor._rotate_handle(shape)
+                editor._on_press(press(*knob))
+                editor._on_motion(press(cx + 100, cy, state=0))  # straight right of the centre
+                editor._on_release(press(cx + 100, cy))
+                self.assertEqual(len(editor.document.shapes), 1)
+                self.assertEqual(editor.document.shapes[0].rotation, 90)
+
+                _anchor, knob = editor._rotate_handle(editor.document.shapes[0])
+                editor._on_press(press(*knob))
+                editor._on_motion(press(cx + 100, cy + 30, state=0x0001))  # Shift snaps to 15°
+                editor._on_release(press(cx + 100, cy + 30))
+                self.assertEqual(editor.document.shapes[0].rotation % 15, 0)
+
+                editor.undo()
+                self.assertEqual(editor.document.shapes[0].rotation, 90, "each turn is one undo step")
+                editor.close()
+        finally:
+            _destroy_root(root)
+
+    def test_the_shape_just_drawn_can_be_moved_without_the_select_tool(self):
+        from types import SimpleNamespace
+
+        root = self._root()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                app = self._app(root, folder)
+                editor = app.open_editor(Image.new("RGB", (400, 300), "white"))
+                editor.set_zoom(1.0)
+                editor._choose_tool("rect")
+                at = lambda x, y: SimpleNamespace(x=x, y=y, state=0)
+                ox, oy = editor._to_canvas(0, 0)
+                editor._on_press(at(ox + 50, oy + 50))
+                editor._on_motion(at(ox + 150, oy + 120))
+                editor._on_release(at(ox + 150, oy + 120))
+                self.assertEqual(len(editor.document.shapes), 1)
+
+                # Grabbing the selected box drags it, still on the rect tool.
+                editor._on_press(at(ox + 100, oy + 50))
+                editor._on_motion(at(ox + 130, oy + 70))
+                editor._on_release(at(ox + 130, oy + 70))
+                self.assertEqual(len(editor.document.shapes), 1, "no second box was drawn")
+                self.assertEqual(editor.document.shapes[0].bounds(), (80, 70, 180, 140))
+
+                # A click without a drag leaves no empty undo step behind.
+                editor._on_press(at(ox + 130, oy + 70))
+                editor._on_release(at(ox + 130, oy + 70))
+                editor.undo()
+                self.assertEqual(editor.document.shapes[0].bounds(), (50, 50, 150, 120))
+
+                # Arrow keys nudge it; a run of presses is one undo step.
+                editor.selected_id = editor.document.shapes[0].id
+                editor.nudge(1, 0)
+                editor.nudge(10, 0)
+                self.assertEqual(editor.document.shapes[0].bounds(), (61, 50, 161, 120))
+                editor.undo()
+                self.assertEqual(editor.document.shapes[0].bounds(), (50, 50, 150, 120))
+
+                # Away from the selected shape the tool draws as before.
+                editor.selected_id = editor.document.shapes[0].id
+                editor._on_press(at(ox + 250, oy + 200))
+                editor._on_motion(at(ox + 300, oy + 250))
+                editor._on_release(at(ox + 300, oy + 250))
+                self.assertEqual(len(editor.document.shapes), 2)
+                editor.close()
+        finally:
+            _destroy_root(root)
+
+    def test_width_and_text_size_are_picked_from_steps(self):
+        from shinclipboard.annotations import Shape
+
+        root = self._root()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                app = self._app(root, folder)
+                app.config["settings"]["annotation_width"] = 5
+                editor = app.open_editor(Image.new("RGB", (80, 40), "white"))
+                self.assertEqual(editor.width_var.get(), "4", "an odd saved width snaps to the nearest step")
+                tiles = [tile for tile, _variable, _value in editor._level_tiles]
+                self.assertEqual([str(tile.cget("text")) for tile in tiles], ["細", "中", "太", "小", "中", "大", "特大"])
+                chosen = editor._colors["accent"]
+                self.assertEqual(tiles[1].cget("background"), chosen, "the current step is lit")
+                self.assertNotEqual(tiles[2].cget("background"), chosen)
+
+                editor.document.shapes.append(Shape("ellipse", [(5, 5), (40, 30)], width=4))
+                editor.selected_id = editor.document.shapes[0].id
+                self.assertTrue(tiles[2].bind("<Button-1>"))
+                editor.width_var.set("8")  # what a click on 太 does; the window is never mapped here
+                self.assertEqual(editor.document.shapes[0].width, 8, "a step restyles the selected shape")
+                self.assertEqual(tiles[2].cget("background"), chosen)
+                self.assertNotEqual(tiles[1].cget("background"), chosen)
+                editor.font_size_var.set("36")
+                self.assertEqual(tiles[5].cget("background"), chosen)
                 editor.close()
         finally:
             _destroy_root(root)
