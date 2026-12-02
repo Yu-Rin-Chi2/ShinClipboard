@@ -29,7 +29,7 @@ from .annotations import (
     text_line_height,
 )
 from .fonts import CATALOG
-from .icons import tool_icon
+from .icons import ICON_SIZE, tool_icon
 from .platform_support import IS_MAC, UI_FONT_FAMILY
 from .theme import THEMES, is_dark
 
@@ -40,7 +40,7 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("arrow", "矢印", "ドラッグで矢印を引きます"),
     ("rect", "矩形", "ドラッグで四角を描きます。描いた直後の図形はドラッグで移動、矢印キーで微調整できます"),
     ("ellipse", "楕円", "ドラッグで楕円を描きます。描いた直後の図形はドラッグで移動、上の丸いつまみで回転できます（Shiftで15°刻み）"),
-    ("freehand", "ペン", "ドラッグで自由に線を描きます"),
+    ("freehand", "ペン", "ドラッグで自由に描いて塗れます。広く塗るときは太さを「極太」にしてください"),
     ("text", "文字", "クリックした位置に文字を入れます"),
     ("number", "番号", "クリックするたびに連番のバッジを置きます"),
     ("highlight", "マーカー", "ドラッグした範囲を半透明で塗ります"),
@@ -58,7 +58,8 @@ FONT_SIZE_KINDS = {"text", "number"}
 
 # The toolbar offers a few steps instead of a number box: picking "太" is
 # quicker than guessing a pixel width. Shapes still store plain numbers.
-WIDTH_LEVELS = (("細", 2), ("中", 4), ("太", 8))
+WIDTH_LEVELS = (("細", 2), ("中", 4), ("太", 8), ("極太", 16))
+DEFAULT_WIDTH = 8  # 太: a thin line is easy to miss on a busy screenshot
 FONT_SIZE_LEVELS = (("小", 16), ("中", 24), ("大", 36), ("特大", 56))
 ROTATE_HANDLE_GAP = 26  # canvas pixels from the selection frame to the rotate knob
 ROTATE_HANDLE_RADIUS = 6
@@ -77,6 +78,7 @@ EXPORT_DIR = "exports"
 EXPORT_MAX_AGE = 24 * 60 * 60
 TOOL_INK = {"light": "#1f2937", "dark": "#e5e7eb"}  # tool glyph colour per theme mode
 SWATCH_SIZE = 20  # pixels per colour swatch, selection ring not included
+TOOL_LABEL_SIZE = 9  # points, for the tool names under the toolbar icons
 # The Text widget's own bindings speak Command on macOS, so the shortcuts
 # offered next to them do too.
 PRIMARY_KEY = "Cmd" if IS_MAC else "Ctrl"
@@ -163,8 +165,9 @@ class ImageEditorWindow:
 
         self.window = tk.Toplevel(app.root)
         self.window.title(f"ShinClipboard - {title}")
-        # macOS sets the same toolbar wider, and at 1080 its last option is cut off.
-        self.window.geometry("1160x760" if IS_MAC else "1080x760")
+        # Wide enough for the option row (about 1095 px on Windows since 極太
+        # joined it); macOS sets the same row wider still.
+        self.window.geometry("1220x760" if IS_MAC else "1140x760")
         self.window.minsize(640, 480)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -173,9 +176,9 @@ class ImageEditorWindow:
         self.tool_var = tk.StringVar(value="arrow")
         self.color_var = tk.StringVar(value=str(settings.get("annotation_color", PALETTE[0])))
         try:
-            width = int(settings.get("annotation_width", 4))
+            width = int(settings.get("annotation_stroke", DEFAULT_WIDTH))
         except (TypeError, ValueError):
-            width = 4
+            width = DEFAULT_WIDTH
         self.width_var = tk.StringVar(value=str(nearest_level(width, WIDTH_LEVELS)))
         self.font_size_var = tk.StringVar(value="24")
         self.font_var = tk.StringVar(value=font_label(str(settings.get("annotation_font", ""))))
@@ -236,13 +239,23 @@ class ImageEditorWindow:
         tools.pack(side="left")
         self._icons: dict[str, ImageTk.PhotoImage] = {}  # Tk drops images nobody references
         self._tool_buttons: list[tk.Radiobutton | tk.Label] = []
+        # Every tile names its tool under the icon: an icon alone left the pen
+        # unnoticed, and the label makes the tile a larger target. All tiles
+        # share the widest label's width so the row reads as one set.
+        # Kept on self: Tk deletes a named font once its Python object is collected.
+        self._tool_label_font = label_font = tkfont.Font(self.window, font=(UI_FONT_FAMILY, TOOL_LABEL_SIZE))
+        tile_width = max(ICON_SIZE + 12, *(label_font.measure(label) + 12 for _name, label, _hint in TOOLS))
         for name, label, hint in TOOLS:
             # Flat tiles that light up under the pointer and stay tinted while
             # chosen, the way a Windows 11 toolbar marks its current tool.
+            tile_options = dict(
+                text=label, compound="top", font=label_font, width=tile_width,
+                borderwidth=0, highlightthickness=0, padx=4, pady=4, cursor="hand2",
+            )
             if IS_MAC:
                 # Aqua draws a Radiobutton as a native bezel and ignores its
                 # colours; a Label is painted exactly as asked.
-                button = tk.Label(tools, borderwidth=0, highlightthickness=0, padx=7, pady=5, cursor="hand2")
+                button = tk.Label(tools, **tile_options)
                 button.bind("<Button-1>", lambda _event, value=name: self._choose_tool(value))
                 button.bind("<Enter>", lambda _event, tile=button: self._hover_tool(tile, True))
                 button.bind("<Leave>", lambda _event, tile=button: self._hover_tool(tile, False))
@@ -255,11 +268,7 @@ class ImageEditorWindow:
                     indicatoron=False,
                     relief="flat",
                     overrelief="flat",
-                    borderwidth=0,
-                    highlightthickness=0,
-                    padx=7,
-                    pady=5,
-                    cursor="hand2",
+                    **tile_options,
                 )
             button.pack(side="left", padx=1)
             self._tool_buttons.append(button)
@@ -548,11 +557,8 @@ class ImageEditorWindow:
                 *points[0], *points[-1], outline=shape.color, width=width,
                 fill=shape.color if shape.filled else "", tags=tags,
             )
-        elif shape.kind == "freehand" and len(points) >= 2:
-            flat = [value for point in points for value in point]
-            # PIL joins the samples with straight segments, so the preview must not
-            # smooth them or the stroke would shift when it is exported.
-            self.canvas.create_line(*flat, fill=shape.color, width=width, smooth=False, tags=tags)
+        elif shape.kind == "freehand":
+            self._draw_stroke(points, shape.color, width, tags)
         elif shape.kind == "text":
             # One item per line: a canvas item spaces lines by Tk's line height,
             # which for CJK faces is far looser than the pitch PIL exports at.
@@ -572,6 +578,23 @@ class ImageEditorWindow:
             self.canvas.create_text(
                 x, y, text=str(shape.number), fill="#ffffff", font=self._font(shape.font_size), tags=tags
             )
+
+    def _draw_stroke(self, points: list[tuple[float, float]], color: str, width: int, tags) -> None:
+        """A pen stroke on the canvas, round-ended like `annotations._draw_freehand` exports it."""
+        if not points:
+            return
+        if len(set(points)) == 1:
+            # Tk draws nothing for a line that goes nowhere; a click is a dot.
+            x, y = points[0]
+            r = width / 2
+            self.canvas.create_oval(x - r, y - r, x + r, y + r, fill=color, outline="", tags=tags)
+            return
+        flat = [value for point in points for value in point]
+        # PIL joins the samples with straight segments, so the preview must not
+        # smooth them or the stroke would shift when it is exported.
+        self.canvas.create_line(
+            *flat, fill=color, width=width, smooth=False, capstyle="round", joinstyle="round", tags=tags,
+        )
 
     def _font(self, size: int, family: str = "") -> tuple[str, int]:
         """A canvas font measured in pixels, the unit PIL uses.
@@ -720,8 +743,9 @@ class ImageEditorWindow:
         # The shape just drawn stays selected, and grabbing it moves it with
         # any tool: a box drawn a little off is put right without first going
         # to the select tool. Only the selected shape is grabbed, so drawing
-        # over other shapes still draws.
-        grabbed = self._selected_under(x, y)
+        # over other shapes still draws. The pen never grabs: painting means
+        # stroke after stroke over the same spot.
+        grabbed = self._selected_under(x, y) if tool != "freehand" else None
         if grabbed is not None:
             self._start_move(grabbed)
             return
@@ -836,7 +860,7 @@ class ImageEditorWindow:
         if draft is None:
             return
         left, top, right, bottom = draft.bounds()
-        if right - left < 3 and bottom - top < 3:
+        if right - left < 3 and bottom - top < 3 and tool != "freehand":  # a pen click leaves a dot
             self.refresh()
             return
         if tool == "crop":
@@ -861,7 +885,9 @@ class ImageEditorWindow:
         self.document.shapes.append(draft)
         # The new shape stays selected, so the toolbar can still adjust it -
         # a thicker arrow is usually wanted right after seeing the first one.
-        self.selected_id = draft.id
+        # Not a pen stroke: a frame round every stroke gets in the way of
+        # painting, and a width picked between strokes is meant for the next one.
+        self.selected_id = None if draft.kind == "freehand" else draft.id
         self.refresh(rebuild_raster=draft.kind in RASTER_KINDS)
 
     def _draw_draft(self) -> None:
@@ -870,9 +896,8 @@ class ImageEditorWindow:
         shape = self._draft
         points = [self._to_canvas(x, y) for x, y in shape.points]
         width = max(1, int(shape.width * self.zoom))
-        if shape.kind == "freehand" and len(points) >= 2:
-            flat = [value for point in points for value in point]
-            self.canvas.create_line(*flat, fill=shape.color, width=width, smooth=True, tags="draft")
+        if shape.kind == "freehand":
+            self._draw_stroke(points, shape.color, width, "draft")
         elif shape.kind == "arrow":
             self.canvas.create_line(
                 *points[0], *points[-1], fill=shape.color, width=width, arrow="last",
@@ -1051,11 +1076,11 @@ class ImageEditorWindow:
             kind=kind,
             points=list(points),
             color=self.color_var.get(),
-            width=self._int(self.width_var, 4, 1, 40),
+            width=self._int(self.width_var, DEFAULT_WIDTH, 1, 40),
             filled=self.filled_var.get(),
             font_size=self._int(self.font_size_var, 24, 8, 200),
             font=self._chosen_font(),
-            strength=max(effective_pixel_block(0), self._int(self.width_var, 4, 1, 40) * 3),
+            strength=max(effective_pixel_block(0), self._int(self.width_var, DEFAULT_WIDTH, 1, 40) * 3),
         )
 
     def _on_zoom_wheel(self, event) -> str:
@@ -1197,9 +1222,11 @@ class ImageEditorWindow:
                     background=colors["window"],
                     activebackground=colors["tool_hover"],
                     selectcolor=colors["tool_selected"],
+                    foreground=colors["foreground"],
+                    activeforeground=colors["foreground"],
                 )
             else:
-                button.configure(image=self._icons[name])
+                button.configure(image=self._icons[name], foreground=colors["foreground"])
         self._paint_level_tiles()
         self._paint_tool_tiles()
 

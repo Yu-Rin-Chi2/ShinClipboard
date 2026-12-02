@@ -212,6 +212,25 @@ class HitTestTests(unittest.TestCase):
         self.assertIsNone(hit_test(document, 62, 70, tolerance=6))
         self.assertIsNotNone(hit_test(document, 54, 70, tolerance=6))
 
+    def test_a_pen_stroke_is_hit_on_its_ink_not_its_bounding_box(self):
+        stroke = Shape("freehand", [(0, 0), (100, 100)], width=8)
+        document = AnnotationDocument([stroke])
+        self.assertIs(hit_test(document, 50, 52, tolerance=2), stroke)
+        self.assertIsNone(hit_test(document, 90, 10, tolerance=6), "the empty corner of its box is not the stroke")
+        dot = Shape("freehand", [(20, 20)], width=10)
+        self.assertIs(hit_test(AnnotationDocument([dot]), 24, 20, tolerance=0), dot)
+
+
+class PenStrokeTests(unittest.TestCase):
+    def test_a_thick_stroke_has_round_ends_and_a_click_leaves_a_dot(self):
+        line = Shape("freehand", [(50, 50), (150, 50)], color="#0000ff", width=20)
+        result = render(_base(), AnnotationDocument([line])).convert("RGB")
+        self.assertEqual(result.getpixel((42, 50)), (0, 0, 255), "the end is capped past the last point")
+        self.assertEqual(result.getpixel((42, 42)), (255, 255, 255), "and rounded, not squared off")
+        dot = Shape("freehand", [(80, 80), (80, 80)], color="#0000ff", width=12)
+        result = render(_base(), AnnotationDocument([dot])).convert("RGB")
+        self.assertEqual(result.getpixel((80, 80)), (0, 0, 255))
+
 
 class RotationTests(unittest.TestCase):
     def _ellipse(self, rotation: float) -> Shape:

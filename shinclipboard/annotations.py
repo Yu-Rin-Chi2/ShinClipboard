@@ -264,6 +264,11 @@ def hit_test(document: AnnotationDocument, x: float, y: float, tolerance: float 
             if left - tolerance <= x_local <= right + tolerance and top - tolerance <= y_local <= bottom + tolerance:
                 return shape
             continue
+        if shape.kind == "freehand":
+            # A long scribble's box covers half the picture; only the ink counts.
+            if shape.points and _near_stroke(shape, x, y, tolerance):
+                return shape
+            continue
         left, top, right, bottom = shape.bounds()
         if shape.kind == "text":
             right = max(right, left + shape.font_size * max(1, len(shape.text)) * 0.6)
@@ -331,8 +336,7 @@ def _draw_vectors(image: Image.Image, document: AnnotationDocument) -> None:
         elif shape.kind == "ellipse":
             _draw_box(draw, shape, draw.ellipse)
         elif shape.kind == "freehand":
-            if len(shape.points) >= 2:
-                draw.line(shape.points, fill=_rgb(shape.color), width=max(1, shape.width), joint="curve")
+            _draw_freehand(draw, shape)
         elif shape.kind == "text":
             if shape.text:
                 draw.text(
@@ -340,6 +344,36 @@ def _draw_vectors(image: Image.Image, document: AnnotationDocument) -> None:
                 )
         elif shape.kind == "number":
             _draw_number(draw, shape)
+
+
+def _draw_freehand(draw: ImageDraw.ImageDraw, shape: Shape) -> None:
+    """A pen stroke with round ends, so a thick pen paints like a marker and a click leaves a dot."""
+    if not shape.points:
+        return
+    color = _rgb(shape.color)
+    width = max(1, shape.width)
+    if len(shape.points) >= 2:
+        draw.line(shape.points, fill=color, width=width, joint="curve")
+    # ImageDraw cuts a line off square; a disc on each end rounds it.
+    radius = width / 2
+    for x, y in {shape.points[0], shape.points[-1]}:
+        draw.ellipse([(x - radius, y - radius), (x + radius, y + radius)], fill=color)
+
+
+def _distance_to_segment(x: float, y: float, a: Point, b: Point) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = dx * dx + dy * dy
+    if length == 0:
+        return hypot(x - a[0], y - a[1])
+    t = max(0.0, min(1.0, ((x - a[0]) * dx + (y - a[1]) * dy) / length))
+    return hypot(x - (a[0] + t * dx), y - (a[1] + t * dy))
+
+
+def _near_stroke(shape: Shape, x: float, y: float, tolerance: float) -> bool:
+    """Whether the point is on the pen line itself, not merely inside its bounding box."""
+    reach = tolerance + shape.width / 2
+    points = shape.points if len(shape.points) >= 2 else shape.points * 2
+    return any(_distance_to_segment(x, y, a, b) <= reach for a, b in zip(points, points[1:]))
 
 
 def _draw_box(draw: ImageDraw.ImageDraw, shape: Shape, method) -> None:

@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw, ImageFilter
 
 from .annotations import Shape, _draw_arrow, _draw_number, resolve_font
 
-ICON_SIZE = 22
+ICON_SIZE = 28
 # Icons are drawn at this multiple and shrunk so the edges come out anti-aliased;
 # ImageDraw itself only produces hard pixels.
 _SUPERSAMPLE = 4
@@ -56,9 +56,20 @@ def _ellipse(image: Image.Image, draw: ImageDraw.ImageDraw, side: int, ink: str)
 
 
 def _freehand(image: Image.Image, draw: ImageDraw.ImageDraw, side: int, ink: str) -> None:
+    """A pencil over a short scribble: a zigzag alone read as a chart, not as a pen."""
     unit = side / 24
-    path = [(3, 17), (6, 8), (9, 15), (12, 6), (15, 16), (18, 9), (21, 14)]
-    draw.line([(x * unit, y * unit) for x, y in path], fill=ink, width=_stroke(side), joint="curve")
+    width = _stroke(side)
+
+    def points(*coords: tuple[float, float]) -> list[tuple[float, float]]:
+        return [(x * unit, y * unit) for x, y in coords]
+
+    scribble = points((3, 21), (7, 19.5), (10, 21.5), (13, 20))
+    draw.line(scribble, fill=_SOFT, width=width, joint="curve")
+    # Body from the tip at lower left up to the end at upper right.
+    body = points((7.2, 15.2), (17.2, 5.2), (20.8, 8.8), (10.8, 18.8))
+    draw.polygon(body, outline=ink, fill=None, width=width)
+    draw.polygon(points((7.2, 15.2), (10.8, 18.8), (5, 21)), fill=ink)
+    draw.line(points((15.2, 7.2), (18.8, 10.8)), fill=ink, width=width)
 
 
 def _text(image: Image.Image, draw: ImageDraw.ImageDraw, side: int, ink: str) -> None:

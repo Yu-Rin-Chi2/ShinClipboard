@@ -52,7 +52,9 @@ def default_config() -> dict[str, Any]:
             "screenshot_copy_after_save": True,
             "screenshot_save_to_history": True,
             "annotation_color": "#e02424",
-            "annotation_width": 4,
+            # Renamed from "annotation_width" (4) when the default became 太, so
+            # the 4 every older config file carries does not keep it at 中.
+            "annotation_stroke": 8,
             "annotation_font": "",  # a family from the font catalog; empty for the platform's default
         },
         "transforms": [

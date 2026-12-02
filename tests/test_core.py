@@ -1410,6 +1410,35 @@ class ScreenshotAppTests(unittest.TestCase):
         finally:
             _destroy_root(root)
 
+    def test_the_pen_paints_stroke_over_stroke_instead_of_moving_the_last_one(self):
+        from types import SimpleNamespace
+
+        root = self._root()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                app = self._app(root, folder)
+                editor = app.open_editor(Image.new("RGB", (400, 300), "white"))
+                editor.set_zoom(1.0)
+                editor._choose_tool("freehand")
+                at = lambda x, y: SimpleNamespace(x=x, y=y, state=0)
+                ox, oy = editor._to_canvas(0, 0)
+                for y in (100, 104):  # the second stroke starts right on the first
+                    editor._on_press(at(ox + 50, oy + y))
+                    editor._on_motion(at(ox + 120, oy + y))
+                    editor._on_motion(at(ox + 200, oy + y))
+                    editor._on_release(at(ox + 200, oy + y))
+                self.assertEqual(len(editor.document.shapes), 2, "both strokes were drawn")
+                self.assertEqual(editor.document.shapes[0].bounds(), (50, 100, 200, 100), "the first did not move")
+                self.assertIsNone(editor.selected_id, "no selection frame round a pen stroke")
+                self.assertEqual(editor.document.shapes[0].width, 8, "the pen starts at 太")
+
+                editor._on_press(at(ox + 300, oy + 200))
+                editor._on_release(at(ox + 300, oy + 200))
+                self.assertEqual(len(editor.document.shapes), 3, "a click with the pen leaves a dot")
+                editor.close()
+        finally:
+            _destroy_root(root)
+
     def test_width_and_text_size_are_picked_from_steps(self):
         from shinclipboard.annotations import Shape
 
@@ -1417,11 +1446,16 @@ class ScreenshotAppTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as folder:
                 app = self._app(root, folder)
-                app.config["settings"]["annotation_width"] = 5
+                editor = app.open_editor(Image.new("RGB", (80, 40), "white"))
+                self.assertEqual(editor.width_var.get(), "8", "太 by default")
+                editor.close()
+                app.config["settings"]["annotation_stroke"] = 5
                 editor = app.open_editor(Image.new("RGB", (80, 40), "white"))
                 self.assertEqual(editor.width_var.get(), "4", "an odd saved width snaps to the nearest step")
                 tiles = [tile for tile, _variable, _value in editor._level_tiles]
-                self.assertEqual([str(tile.cget("text")) for tile in tiles], ["細", "中", "太", "小", "中", "大", "特大"])
+                self.assertEqual(
+                    [str(tile.cget("text")) for tile in tiles], ["細", "中", "太", "極太", "小", "中", "大", "特大"]
+                )
                 chosen = editor._colors["accent"]
                 self.assertEqual(tiles[1].cget("background"), chosen, "the current step is lit")
                 self.assertNotEqual(tiles[2].cget("background"), chosen)
@@ -1433,8 +1467,11 @@ class ScreenshotAppTests(unittest.TestCase):
                 self.assertEqual(editor.document.shapes[0].width, 8, "a step restyles the selected shape")
                 self.assertEqual(tiles[2].cget("background"), chosen)
                 self.assertNotEqual(tiles[1].cget("background"), chosen)
+                editor.width_var.set("16")
+                self.assertEqual(editor.document.shapes[0].width, 16, "極太 is a step too")
+                self.assertEqual(tiles[3].cget("background"), chosen)
                 editor.font_size_var.set("36")
-                self.assertEqual(tiles[5].cget("background"), chosen)
+                self.assertEqual(tiles[6].cget("background"), chosen)
                 editor.close()
         finally:
             _destroy_root(root)
